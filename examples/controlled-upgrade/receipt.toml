@@ -1,0 +1,18 @@
+schema_version = 1
+policy = "policy.toml"
+
+[baseline]
+project_root = "."
+source = "Counter.vy"
+compiler = "./bin/fake-vyper-baseline"
+evm_version = "prague"
+optimize = "gas"
+trace_command = ["./tests/write_traces.py"]
+
+[candidate]
+project_root = "."
+source = "Counter.vy"
+compiler = "./bin/fake-vyper-candidate"
+evm_version = "prague"
+optimize = "gas"
+trace_command = ["./tests/write_traces.py"]

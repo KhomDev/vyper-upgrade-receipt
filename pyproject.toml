@@ -1,0 +1,52 @@
+[project]
+name = "vyper-upgrade-receipt"
+version = "0.1.0"
+description = "Reproducible evidence receipts for Vyper contract upgrades"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+authors = [{ name = "KhomDev" }]
+keywords = ["vyper", "security", "upgrade", "compiler", "receipt"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Security",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://khomdev.org"
+Source = "https://github.com/KhomDev/vyper-upgrade-receipt"
+Issues = "https://github.com/KhomDev/vyper-upgrade-receipt/issues"
+
+[project.scripts]
+vyper-upgrade-receipt = "vyper_upgrade_receipt.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.11",
+]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vyper_upgrade_receipt"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "UP", "S", "B", "SIM"]
+per-file-ignores = { "**/tests/*" = ["S101", "S105", "S108", "S603"], "src/vyper_upgrade_receipt/core.py" = ["S603"] }
+
+[tool.ruff.format]
+quote-style = "double"

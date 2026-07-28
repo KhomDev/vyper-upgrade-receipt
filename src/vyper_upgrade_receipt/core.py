@@ -1,0 +1,833 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import tomllib
+from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path
+from typing import Any
+
+SCHEMA_VERSION = 1
+TRACE_OUTPUT_PLACEHOLDER = "{trace_output}"
+TRACE_COMMAND_TIMEOUT_SECONDS = 120
+COMPILER_TIMEOUT_SECONDS = 120
+COMPILER_VERSION_TIMEOUT_SECONDS = 10
+LIMITATIONS = (
+    "This receipt records declared source, compiler, policy, and trace evidence.",
+    "It does not prove test-command integrity or that the traces exercised intended behavior.",
+    "It does not prove compiler equivalence, production deployment identity, or production safety.",
+)
+
+
+class ReceiptError(ValueError):
+    """A malformed input, failed runner, or unavailable receipt artifact."""
+
+
+@dataclass(frozen=True)
+class Artifact:
+    path: str
+    compiler: dict[str, Any]
+    source: dict[str, Any]
+    abi: tuple[dict[str, Any], ...]
+    method_identifiers: dict[str, str]
+    storage_layout: dict[str, Any]
+    bytecode_runtime: str
+    traces: tuple[dict[str, Any], ...]
+
+
+@dataclass(frozen=True)
+class Policy:
+    fail_on: frozenset[str] = field(
+        default_factory=lambda: frozenset({"abi", "selectors", "storage", "traces"})
+    )
+    ignore_trace_fields: frozenset[str] = field(
+        default_factory=lambda: frozenset({"gas", "gas_used", "execution_time_ns"})
+    )
+    require_traces: bool = True
+
+
+@dataclass(frozen=True)
+class Difference:
+    category: str
+    path: str
+    severity: str
+    baseline: Any
+    candidate: Any
+
+
+@dataclass(frozen=True)
+class DiffReport:
+    status: str
+    behavior_status: str
+    differences: tuple[Difference, ...]
+    compared_trace_cases: tuple[str, ...]
+    notes: tuple[str, ...] = ()
+
+    @property
+    def exit_code(self) -> int:
+        if self.status == "FAIL":
+            return 1
+        if self.status == "UNASSESSED":
+            return 3
+        return 0
+
+
+@dataclass(frozen=True)
+class CompilerFingerprint:
+    executable: str
+    version: str
+    sha256: str
+
+
+@dataclass(frozen=True)
+class ReceiptSide:
+    name: str
+    project_root: str
+    source: str
+    compiler: str
+    evm_version: str
+    optimize: str
+    trace_command: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ReceiptManifest:
+    path: str
+    policy: str
+    baseline: ReceiptSide
+    candidate: ReceiptSide
+
+
+@dataclass(frozen=True)
+class FileDigest:
+    path: str
+    sha256: str
+
+
+@dataclass(frozen=True)
+class TraceProvenance:
+    path: str
+    sha256: str
+    case_count: int
+
+
+@dataclass(frozen=True)
+class ReceiptSideProvenance:
+    project_root: str
+    source: FileDigest
+    compiler: CompilerFingerprint
+    evm_version: str
+    optimize: str
+    trace: TraceProvenance
+
+
+@dataclass(frozen=True)
+class ReceiptReport:
+    status: str
+    manifest: FileDigest
+    policy: FileDigest
+    baseline: ReceiptSideProvenance
+    candidate: ReceiptSideProvenance
+    diff_report: DiffReport
+    limitations: tuple[str, ...] = LIMITATIONS
+
+    @property
+    def exit_code(self) -> int:
+        return self.diff_report.exit_code
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _required_string(table: dict[str, Any], field: str, context: str) -> str:
+    value = table.get(field)
+    if not isinstance(value, str) or not value:
+        raise ReceiptError(f"{context}.{field} must be a non-empty string")
+    return value
+
+
+def _validate_keys(table: dict[str, Any], allowed: set[str], context: str) -> None:
+    unknown = sorted(set(table) - allowed)
+    if unknown:
+        raise ReceiptError(f"unsupported {context} fields: {', '.join(unknown)}")
+
+
+def _resolve_from(base: Path, value: str) -> Path:
+    candidate = Path(value)
+    return candidate.resolve() if candidate.is_absolute() else (base / candidate).resolve()
+
+
+def _resolve_compiler(project_root: Path, value: str) -> str:
+    candidate = Path(value)
+    if candidate.is_absolute() or candidate.parent != Path(".") or value.startswith("."):
+        return _resolve_from(project_root, value).as_posix()
+    return value
+
+
+def _trace_command(table: dict[str, Any], context: str) -> tuple[str, ...]:
+    value = table.get("trace_command")
+    if not isinstance(value, list) or not value or not all(isinstance(item, str) for item in value):
+        raise ReceiptError(f"{context}.trace_command must be a non-empty argv array of strings")
+    if not value[0]:
+        raise ReceiptError(f"{context}.trace_command executable must not be empty")
+    for argument in value:
+        if ("{" in argument or "}" in argument) and argument != TRACE_OUTPUT_PLACEHOLDER:
+            raise ReceiptError(
+                f"{context}.trace_command has unsupported placeholder {argument!r}; "
+                f"only {TRACE_OUTPUT_PLACEHOLDER!r} is supported as a whole argument"
+            )
+    return tuple(value)
+
+
+def _load_side(manifest_dir: Path, name: str, raw: object) -> ReceiptSide:
+    if not isinstance(raw, dict):
+        raise ReceiptError(f"[{name}] must be a table")
+    fields = {
+        "project_root",
+        "source",
+        "compiler",
+        "evm_version",
+        "optimize",
+        "trace_command",
+    }
+    _validate_keys(raw, fields, name)
+    project_root = _resolve_from(manifest_dir, _required_string(raw, "project_root", name))
+    if not project_root.is_dir():
+        raise ReceiptError(f"{name}.project_root is not a directory: {project_root}")
+    source = _resolve_from(project_root, _required_string(raw, "source", name))
+    if not source.is_relative_to(project_root):
+        raise ReceiptError(f"{name}.source must be inside project_root")
+    if not source.is_file():
+        raise ReceiptError(f"{name}.source is not a file: {source}")
+    optimize = _required_string(raw, "optimize", name)
+    if optimize not in {"gas", "codesize", "none"}:
+        raise ReceiptError(f"{name}.optimize must be gas, codesize, or none")
+    return ReceiptSide(
+        name=name,
+        project_root=project_root.as_posix(),
+        source=source.as_posix(),
+        compiler=_resolve_compiler(project_root, _required_string(raw, "compiler", name)),
+        evm_version=_required_string(raw, "evm_version", name),
+        optimize=optimize,
+        trace_command=_trace_command(raw, name),
+    )
+
+
+def load_receipt_manifest(path: str | Path) -> ReceiptManifest:
+    manifest_path = Path(path).resolve()
+    try:
+        with manifest_path.open("rb") as handle:
+            raw = tomllib.load(handle)
+    except tomllib.TOMLDecodeError as exc:
+        raise ReceiptError(f"invalid receipt TOML in {manifest_path}: {exc}") from exc
+    except OSError as exc:
+        raise ReceiptError(f"could not read receipt manifest {manifest_path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ReceiptError("receipt manifest root must be a table")
+    _validate_keys(raw, {"schema_version", "policy", "baseline", "candidate"}, "receipt manifest")
+    if type(raw.get("schema_version")) is not int or raw["schema_version"] != SCHEMA_VERSION:
+        raise ReceiptError(f"schema_version must be {SCHEMA_VERSION}")
+    policy = _resolve_from(
+        manifest_path.parent, _required_string(raw, "policy", "receipt manifest")
+    )
+    if not policy.is_file():
+        raise ReceiptError(f"receipt manifest.policy is not a file: {policy}")
+    return ReceiptManifest(
+        path=manifest_path.as_posix(),
+        policy=policy.as_posix(),
+        baseline=_load_side(manifest_path.parent, "baseline", raw.get("baseline")),
+        candidate=_load_side(manifest_path.parent, "candidate", raw.get("candidate")),
+    )
+
+
+def _executable(value: str) -> str:
+    if not value:
+        raise ReceiptError("compiler executable must not be empty")
+    resolved = shutil.which(value)
+    if resolved is None:
+        candidate = Path(value).resolve()
+        if not candidate.is_file():
+            raise ReceiptError(f"compiler executable not found: {value}")
+        resolved = str(candidate)
+    executable = Path(resolved).resolve()
+    if not executable.is_file():
+        raise ReceiptError(f"compiler executable not found: {value}")
+    if not os.access(executable, os.X_OK):
+        raise ReceiptError(f"compiler executable is not executable: {executable}")
+    return executable.as_posix()
+
+
+def fingerprint_compiler(compiler: str) -> CompilerFingerprint:
+    executable = _executable(compiler)
+    try:
+        version_result = subprocess.run(
+            [executable, "--version"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=COMPILER_VERSION_TIMEOUT_SECONDS,
+            shell=False,
+        )
+    except OSError as exc:
+        raise ReceiptError(f"could not execute compiler version command: {exc}") from exc
+    if version_result.returncode != 0:
+        message = version_result.stderr.strip() or version_result.stdout.strip()
+        raise ReceiptError(
+            f"compiler version command exited {version_result.returncode}: {message}"
+        )
+    version = version_result.stdout.strip() or version_result.stderr.strip()
+    if not version:
+        raise ReceiptError("compiler version command returned no version")
+    return CompilerFingerprint(
+        executable=executable,
+        version=version,
+        sha256=_sha256(Path(executable)),
+    )
+
+
+def _contract_payload(raw: dict[str, Any]) -> dict[str, Any]:
+    if raw.get("schema_version") == 1 and isinstance(raw.get("contract"), dict):
+        return raw["contract"]
+    if any(key in raw for key in ("abi", "method_identifiers", "layout", "storage_layout")):
+        return raw
+    candidates = [
+        value
+        for key, value in raw.items()
+        if key != "version" and isinstance(value, dict) and isinstance(value.get("abi"), list)
+    ]
+    if len(candidates) != 1:
+        raise ReceiptError("compiler artifact must contain exactly one contract payload")
+    return candidates[0]
+
+
+def compile_artifact(
+    fingerprint: CompilerFingerprint,
+    source: str | Path,
+    *,
+    evm_version: str,
+    optimize: str,
+    project_root: str | Path,
+    traces: tuple[dict[str, Any], ...],
+) -> Artifact:
+    source_path = Path(source).resolve()
+    root = Path(project_root).resolve()
+    if not source_path.is_relative_to(root):
+        raise ReceiptError("source must be inside project_root")
+    command = [
+        fingerprint.executable,
+        "-f",
+        "combined_json",
+        "--evm-version",
+        evm_version,
+        "-O",
+        optimize,
+        "-p",
+        root.as_posix(),
+        source_path.as_posix(),
+    ]
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=root,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=COMPILER_TIMEOUT_SECONDS,
+            shell=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ReceiptError(f"compiler invocation failed: {exc}") from exc
+    if completed.returncode != 0:
+        message = completed.stderr.strip() or completed.stdout.strip()
+        raise ReceiptError(f"compiler exited {completed.returncode}: {message}")
+    try:
+        raw = json.loads(completed.stdout)
+    except json.JSONDecodeError as exc:
+        raise ReceiptError("compiler did not return combined_json") from exc
+    if not isinstance(raw, dict):
+        raise ReceiptError("combined_json root must be an object")
+    contract = _contract_payload(raw)
+    captured = {
+        "compiler": {
+            "executable": fingerprint.executable,
+            "version": fingerprint.version,
+            "evm_version": evm_version,
+            "optimize": optimize,
+        },
+        "source": {
+            "path": source_path.relative_to(root).as_posix(),
+            "sha256": _sha256(source_path),
+        },
+        "contract": contract,
+        "traces": list(traces),
+    }
+    return _artifact_from_data(captured, "captured-artifact")
+
+
+def _artifact_from_data(raw: object, path: str) -> Artifact:
+    if not isinstance(raw, dict):
+        raise ReceiptError("artifact root must be a JSON object")
+    payload = _contract_payload(raw)
+    abi = payload.get("abi", [])
+    methods = payload.get("method_identifiers", {})
+    layout = payload.get("storage_layout", payload.get("layout", {}))
+    traces = raw.get("traces", payload.get("traces", []))
+    bytecode = payload.get("bytecode_runtime", payload.get("deployed_bytecode", ""))
+    if isinstance(bytecode, dict):
+        bytecode = bytecode.get("bytecode", "")
+    compiler = raw.get("compiler", {})
+    source = raw.get("source", {})
+    if not isinstance(abi, list):
+        raise ReceiptError("abi must be an array")
+    if not isinstance(methods, dict):
+        raise ReceiptError("method_identifiers must be an object")
+    if not isinstance(layout, dict):
+        raise ReceiptError("storage layout must be an object")
+    if not isinstance(traces, list) or not all(isinstance(item, dict) for item in traces):
+        raise ReceiptError("traces must be an array of objects")
+    if not isinstance(compiler, dict) or not isinstance(source, dict):
+        raise ReceiptError("compiler and source metadata must be objects")
+    return Artifact(
+        path=path,
+        compiler=compiler,
+        source=source,
+        abi=tuple(abi),
+        method_identifiers={str(key): str(value) for key, value in methods.items()},
+        storage_layout=layout,
+        bytecode_runtime=str(bytecode),
+        traces=tuple(traces),
+    )
+
+
+def _set_of_strings(value: object, field: str) -> frozenset[str]:
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ReceiptError(f"{field} must be a list of strings")
+    return frozenset(value)
+
+
+def load_policy(path: str | Path) -> Policy:
+    try:
+        with Path(path).open("rb") as handle:
+            raw = tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ReceiptError(f"could not load policy: {exc}") from exc
+    policy = raw.get("policy", {})
+    if not isinstance(policy, dict):
+        raise ReceiptError("[policy] must be a table")
+    fail_on = _set_of_strings(
+        policy.get("fail_on", ["abi", "selectors", "storage", "traces"]), "policy.fail_on"
+    )
+    unknown = fail_on - {"abi", "selectors", "storage", "traces", "bytecode", "source"}
+    if unknown:
+        raise ReceiptError(f"unsupported fail_on categories: {', '.join(sorted(unknown))}")
+    ignored = _set_of_strings(
+        policy.get("ignore_trace_fields", ["gas", "gas_used", "execution_time_ns"]),
+        "policy.ignore_trace_fields",
+    )
+    require_traces = policy.get("require_traces", True)
+    if not isinstance(require_traces, bool):
+        raise ReceiptError("policy.require_traces must be a boolean")
+    return Policy(fail_on=fail_on, ignore_trace_fields=ignored, require_traces=require_traces)
+
+
+def _abi_type(parameter: dict[str, Any]) -> str:
+    value = str(parameter.get("type", ""))
+    if value.startswith("tuple"):
+        suffix = value[5:]
+        components = parameter.get("components", [])
+        if isinstance(components, list):
+            return f"({','.join(_abi_type(item) for item in components)}){suffix}"
+    return value
+
+
+def _abi_index(abi: tuple[dict[str, Any], ...]) -> dict[str, dict[str, Any]]:
+    indexed: dict[str, dict[str, Any]] = {}
+    for item in abi:
+        kind = str(item.get("type", "function"))
+        name = str(item.get("name", kind))
+        inputs = item.get("inputs", [])
+        signature = f"{name}({','.join(_abi_type(value) for value in inputs)})"
+        indexed[f"{kind}:{signature}"] = {
+            "stateMutability": item.get("stateMutability", ""),
+            "outputs": [_abi_type(value) for value in item.get("outputs", [])],
+            "anonymous": item.get("anonymous", False),
+        }
+    return indexed
+
+
+def _clean_trace(value: Any, ignored: frozenset[str]) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _clean_trace(item, ignored)
+            for key, item in sorted(value.items())
+            if key not in ignored
+        }
+    if isinstance(value, list):
+        return [_clean_trace(item, ignored) for item in value]
+    return value
+
+
+def _trace_index(traces: tuple[dict[str, Any], ...], ignored: frozenset[str]) -> dict[str, Any]:
+    indexed: dict[str, Any] = {}
+    for trace in traces:
+        case = trace.get("case")
+        if not isinstance(case, str) or not case:
+            raise ReceiptError("every trace requires a non-empty case string")
+        if case in indexed:
+            raise ReceiptError(f"duplicate trace case: {case}")
+        indexed[case] = _clean_trace(trace, ignored)
+    return indexed
+
+
+def _mapping_differences(
+    category: str,
+    baseline: dict[str, Any],
+    candidate: dict[str, Any],
+    severity: str,
+) -> list[Difference]:
+    differences: list[Difference] = []
+    for key in sorted(set(baseline) | set(candidate)):
+        left = baseline.get(key, "<missing>")
+        right = candidate.get(key, "<missing>")
+        if left != right:
+            differences.append(Difference(category, key, severity, left, right))
+    return differences
+
+
+def compare(baseline: Artifact, candidate: Artifact, policy: Policy) -> DiffReport:
+    differences: list[Difference] = []
+    differences.extend(
+        _mapping_differences("abi", _abi_index(baseline.abi), _abi_index(candidate.abi), "breaking")
+    )
+    differences.extend(
+        _mapping_differences(
+            "selectors", baseline.method_identifiers, candidate.method_identifiers, "breaking"
+        )
+    )
+    if baseline.storage_layout != candidate.storage_layout:
+        differences.append(
+            Difference(
+                "storage", "layout", "breaking", baseline.storage_layout, candidate.storage_layout
+            )
+        )
+    if baseline.bytecode_runtime != candidate.bytecode_runtime:
+        differences.append(
+            Difference(
+                "bytecode",
+                "runtime",
+                "informational",
+                baseline.bytecode_runtime,
+                candidate.bytecode_runtime,
+            )
+        )
+    if baseline.source != candidate.source:
+        differences.append(
+            Difference("source", "metadata", "informational", baseline.source, candidate.source)
+        )
+
+    baseline_traces = _trace_index(baseline.traces, policy.ignore_trace_fields)
+    candidate_traces = _trace_index(candidate.traces, policy.ignore_trace_fields)
+    trace_cases = tuple(sorted(set(baseline_traces) | set(candidate_traces)))
+    if not baseline_traces and not candidate_traces:
+        behavior_status = "UNASSESSED"
+    else:
+        trace_differences = _mapping_differences(
+            "traces", baseline_traces, candidate_traces, "semantic"
+        )
+        differences.extend(trace_differences)
+        behavior_status = "FAIL" if trace_differences else "PASS"
+
+    failing = [difference for difference in differences if difference.category in policy.fail_on]
+    if failing:
+        status = "FAIL"
+    elif behavior_status == "UNASSESSED" and policy.require_traces:
+        status = "UNASSESSED"
+    else:
+        status = "PASS"
+    notes: list[str] = []
+    if behavior_status == "UNASSESSED":
+        notes.append("no execution traces were present on either side")
+    if any(difference.category == "bytecode" for difference in differences):
+        notes.append("runtime bytecode changed; informational unless policy fails on bytecode")
+    return DiffReport(
+        status=status,
+        behavior_status=behavior_status,
+        differences=tuple(differences),
+        compared_trace_cases=trace_cases,
+        notes=tuple(notes),
+    )
+
+
+def _expanded_trace_command(side: ReceiptSide, trace_output: Path) -> list[str]:
+    return [
+        trace_output.as_posix() if argument == TRACE_OUTPUT_PLACEHOLDER else argument
+        for argument in side.trace_command
+    ]
+
+
+def run_trace_command(side: ReceiptSide, trace_output: str | Path) -> None:
+    output_path = Path(trace_output).resolve()
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "VYPER_UPGRADE_RECEIPT_SIDE": side.name,
+            "VYPER_UPGRADE_RECEIPT_TRACE_OUTPUT": output_path.as_posix(),
+            "VYPER_UPGRADE_RECEIPT_VYPER_COMPILER": side.compiler,
+        }
+    )
+    try:
+        completed = subprocess.run(  # noqa: S603 - validated manifest argv is explicit input.
+            _expanded_trace_command(side, output_path),
+            cwd=side.project_root,
+            env=environment,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=TRACE_COMMAND_TIMEOUT_SECONDS,
+            shell=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ReceiptError(
+            f"{side.name}.trace_command timed out after {TRACE_COMMAND_TIMEOUT_SECONDS} seconds"
+        ) from exc
+    except OSError as exc:
+        raise ReceiptError(f"could not run {side.name}.trace_command: {exc}") from exc
+    if completed.returncode != 0:
+        raise ReceiptError(f"{side.name}.trace_command exited {completed.returncode}")
+
+
+def load_trace_output(path: str | Path) -> tuple[dict[str, Any], ...]:
+    trace_path = Path(path).resolve()
+    if not trace_path.is_file():
+        raise ReceiptError(f"trace output was not written: {trace_path}")
+    try:
+        raw = json.loads(trace_path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ReceiptError(f"invalid trace JSON in {trace_path}: {exc}") from exc
+    traces = raw.get("traces") if isinstance(raw, dict) else raw
+    if not isinstance(traces, list) or not all(isinstance(trace, dict) for trace in traces):
+        raise ReceiptError("trace output must be an array or an object with a traces array")
+    _trace_index(tuple(traces), frozenset())
+    return tuple(traces)
+
+
+def _ensure_inside_output(path: Path, output_dir: Path) -> None:
+    if not path.resolve().is_relative_to(output_dir.resolve()):
+        raise ReceiptError(f"output path is outside requested output directory: {path}")
+
+
+def _prepare_output_dir(value: str | Path) -> Path:
+    output_dir = Path(value).resolve()
+    if output_dir.exists() and not output_dir.is_dir():
+        raise ReceiptError(f"output directory is not a directory: {output_dir}")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    return output_dir
+
+
+def _temporary_trace_path(output_dir: Path, side_name: str) -> Path:
+    descriptor, value = tempfile.mkstemp(
+        prefix=f".{side_name}.trace.", suffix=".json", dir=output_dir
+    )
+    os.close(descriptor)
+    path = Path(value).resolve()
+    _ensure_inside_output(path, output_dir)
+    return path
+
+
+def _final_trace_path(output_dir: Path, side_name: str) -> Path:
+    path = output_dir / f"{side_name}.trace.generated.json"
+    _ensure_inside_output(path, output_dir)
+    if path.is_symlink():
+        raise ReceiptError(f"refusing symlink trace output path: {path}")
+    return path
+
+
+def _capture_side(side: ReceiptSide, output_dir: Path) -> tuple[ReceiptSideProvenance, Artifact]:
+    fingerprint = fingerprint_compiler(side.compiler)
+    executable_side = replace(side, compiler=fingerprint.executable)
+    temporary_trace = _temporary_trace_path(output_dir, side.name)
+    final_trace = _final_trace_path(output_dir, side.name)
+    try:
+        temporary_trace.unlink()
+        run_trace_command(executable_side, temporary_trace)
+        if temporary_trace.is_symlink():
+            raise ReceiptError(f"refusing symlink trace output path: {temporary_trace}")
+        traces = load_trace_output(temporary_trace)
+        temporary_trace.replace(final_trace)
+    except Exception:
+        temporary_trace.unlink(missing_ok=True)
+        raise
+    artifact = compile_artifact(
+        fingerprint,
+        executable_side.source,
+        evm_version=executable_side.evm_version,
+        optimize=executable_side.optimize,
+        project_root=executable_side.project_root,
+        traces=traces,
+    )
+    source_path = Path(executable_side.source)
+    project_root = Path(executable_side.project_root)
+    provenance = ReceiptSideProvenance(
+        project_root=project_root.as_posix(),
+        source=FileDigest(
+            path=source_path.relative_to(project_root).as_posix(),
+            sha256=_sha256(source_path),
+        ),
+        compiler=fingerprint,
+        evm_version=executable_side.evm_version,
+        optimize=executable_side.optimize,
+        trace=TraceProvenance(
+            path=final_trace.name,
+            sha256=_sha256(final_trace),
+            case_count=len(traces),
+        ),
+    )
+    return provenance, artifact
+
+
+def _strict_unassessed(
+    report: DiffReport, baseline: ReceiptSideProvenance, candidate: ReceiptSideProvenance
+) -> DiffReport:
+    if baseline.trace.case_count and candidate.trace.case_count:
+        return report
+    note = "one or both trace outputs were empty; receipt behavior is unassessed"
+    return replace(
+        report,
+        status="UNASSESSED",
+        behavior_status="UNASSESSED",
+        notes=tuple((*report.notes, note)),
+    )
+
+
+def run_receipt(manifest_path: str | Path, output_dir: str | Path) -> ReceiptReport:
+    manifest = load_receipt_manifest(manifest_path)
+    destination = _prepare_output_dir(output_dir)
+    policy = load_policy(manifest.policy)
+    baseline_provenance, baseline_artifact = _capture_side(manifest.baseline, destination)
+    candidate_provenance, candidate_artifact = _capture_side(manifest.candidate, destination)
+    diff_report = _strict_unassessed(
+        compare(baseline_artifact, candidate_artifact, policy),
+        baseline_provenance,
+        candidate_provenance,
+    )
+    receipt = ReceiptReport(
+        status=diff_report.status,
+        manifest=FileDigest(path=manifest.path, sha256=_sha256(Path(manifest.path))),
+        policy=FileDigest(path=manifest.policy, sha256=_sha256(Path(manifest.policy))),
+        baseline=baseline_provenance,
+        candidate=candidate_provenance,
+        diff_report=diff_report,
+    )
+    write_receipt_outputs(receipt, destination)
+    return receipt
+
+
+def receipt_data(receipt: ReceiptReport) -> dict[str, Any]:
+    def side_data(side: ReceiptSideProvenance) -> dict[str, Any]:
+        return {
+            "project_root": side.project_root,
+            "source": asdict(side.source),
+            "compiler": {
+                "executable": side.compiler.executable,
+                "version": side.compiler.version,
+                "sha256": side.compiler.sha256,
+                "executable_sha256": side.compiler.sha256,
+                "evm_version": side.evm_version,
+                "optimize": side.optimize,
+            },
+            "trace": asdict(side.trace),
+        }
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "kind": "vyper-upgrade-receipt",
+        "status": receipt.status,
+        "manifest": asdict(receipt.manifest),
+        "policy": asdict(receipt.policy),
+        "baseline": side_data(receipt.baseline),
+        "candidate": side_data(receipt.candidate),
+        "trace_case_count": {
+            "baseline": receipt.baseline.trace.case_count,
+            "candidate": receipt.candidate.trace.case_count,
+        },
+        "diff_report": asdict(receipt.diff_report),
+        "limitations": list(receipt.limitations),
+    }
+
+
+def render_receipt_json(receipt: ReceiptReport) -> str:
+    return json.dumps(receipt_data(receipt), indent=2, sort_keys=True) + "\n"
+
+
+def _markdown_cell(value: object, limit: int = 64) -> str:
+    rendered = json.dumps(value, sort_keys=True, default=str)
+    if len(rendered) > limit:
+        rendered = rendered[: limit - 1] + "…"
+    return rendered.replace("|", "\\|")
+
+
+def render_receipt_markdown(receipt: ReceiptReport) -> str:
+    lines = [
+        "# Vyper upgrade receipt",
+        "",
+        f"Overall status: **{receipt.status}**  ",
+        f"Behavior status: **{receipt.diff_report.behavior_status}** "
+        f"({len(receipt.diff_report.compared_trace_cases)} compared trace cases)",
+        "",
+        "## Evidence",
+        "",
+        "| Input | Path | SHA-256 |",
+        "|---|---|---|",
+        f"| manifest | `{receipt.manifest.path}` | `{receipt.manifest.sha256}` |",
+        f"| policy | `{receipt.policy.path}` | `{receipt.policy.sha256}` |",
+        "",
+        "| Side | Source | Compiler | Compiler SHA-256 | Trace | Cases |",
+        "|---|---|---|---|---|---:|",
+    ]
+    for name, side in (("baseline", receipt.baseline), ("candidate", receipt.candidate)):
+        lines.append(
+            f"| {name} | `{side.source.path}` `{side.source.sha256}` | "
+            f"`{side.compiler.version}` | `{side.compiler.sha256}` | "
+            f"`{side.trace.path}` `{side.trace.sha256}` | {side.trace.case_count} |"
+        )
+    lines.extend(
+        [
+            "",
+            "## Diff report",
+            "",
+            "| Severity | Category | Path | Baseline | Candidate |",
+            "|---|---|---|---|---|",
+        ]
+    )
+    for difference in receipt.diff_report.differences:
+        lines.append(
+            f"| {difference.severity} | {difference.category} | `{difference.path}` | "
+            f"`{_markdown_cell(difference.baseline)}` | "
+            f"`{_markdown_cell(difference.candidate)}` |"
+        )
+    if not receipt.diff_report.differences:
+        lines.append("| — | — | — | no differences | no differences |")
+    if receipt.diff_report.notes:
+        lines.extend(["", "## Notes", ""])
+        lines.extend(f"- {note}" for note in receipt.diff_report.notes)
+    lines.extend(["", "## Limitations", ""])
+    lines.extend(f"- {limitation}" for limitation in receipt.limitations)
+    return "\n".join(lines) + "\n"
+
+
+def write_receipt_outputs(receipt: ReceiptReport, output_dir: str | Path) -> tuple[Path, Path]:
+    destination = _prepare_output_dir(output_dir)
+    json_path = destination / "receipt.generated.json"
+    markdown_path = destination / "receipt.generated.md"
+    _ensure_inside_output(json_path, destination)
+    _ensure_inside_output(markdown_path, destination)
+    if json_path.is_symlink() or markdown_path.is_symlink():
+        raise ReceiptError("refusing symlink receipt output path")
+    json_path.write_text(render_receipt_json(receipt))
+    markdown_path.write_text(render_receipt_markdown(receipt))
+    return json_path, markdown_path

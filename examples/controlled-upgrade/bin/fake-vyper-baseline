@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+import json
+import sys
+
+
+if "--version" in sys.argv:
+    print("fake-vyper 0.4.3")
+else:
+    print(
+        json.dumps(
+            {
+                "Counter.vy": {
+                    "abi": [
+                        {
+                            "inputs": [{"name": "amount", "type": "uint256"}],
+                            "name": "increment",
+                            "outputs": [],
+                            "stateMutability": "nonpayable",
+                            "type": "function",
+                        },
+                        {
+                            "inputs": [],
+                            "name": "current",
+                            "outputs": [{"name": "", "type": "uint256"}],
+                            "stateMutability": "view",
+                            "type": "function",
+                        },
+                    ],
+                    "bytecode_runtime": "0x6001600055",
+                    "layout": {"value": {"slot": 0, "type": "uint256"}},
+                    "method_identifiers": {
+                        "current()": "0x4a1e2a0b",
+                        "increment(uint256)": "0x7cf5dab0",
+                    },
+                }
+            }
+        )
+    )

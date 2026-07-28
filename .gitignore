@@ -1,0 +1,16 @@
+.venv/
+.ruff_cache/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# Generated receipt evidence. Authored docs remain tracked.
+artifacts/
+reports/
+*.generated.json
+*.generated.md
