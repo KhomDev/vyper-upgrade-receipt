@@ -4,12 +4,12 @@ version = "0.1.0"
 description = "Reproducible evidence receipts for Vyper contract upgrades"
 readme = "README.md"
 requires-python = ">=3.12"
-license = { text = "MIT" }
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
 authors = [{ name = "KhomDev" }]
 keywords = ["vyper", "security", "upgrade", "compiler", "receipt"]
 classifiers = [
     "Development Status :: 3 - Alpha",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3.12",
     "Topic :: Security",
 ]
