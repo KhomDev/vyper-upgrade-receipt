@@ -24,7 +24,7 @@ LIMITATIONS = (
 
 
 class ReceiptError(ValueError):
-    """A malformed input, failed runner, or unavailable receipt artifact."""
+    pass
 
 
 @dataclass(frozen=True)
