@@ -290,3 +290,66 @@ def test_unexpected_exception_returns_two(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.setattr("vyper_upgrade_receipt.cli.run_receipt", broken)
 
     assert main(["receipt.toml", "--output-dir", str(tmp_path)]) == 2
+
+
+def test_compiler_replaced_during_capture_returns_two(tmp_path: Path):
+    fixture = _copy_fixture(tmp_path)
+    _write_runner(
+        fixture,
+        "compiler.write_bytes(compiler.read_bytes() + b'# replaced\\n')\n"
+        "output.write_text(json.dumps([{'case': 'a', 'success': True}]))",
+    )
+
+    assert _command(fixture, tmp_path / "out") == 2
+
+
+def test_compiler_replacing_itself_on_version_query_returns_two(tmp_path: Path):
+    fixture = _copy_fixture(tmp_path)
+    compiler = fixture / "bin" / "fake-vyper-baseline"
+    compiler.write_text(
+        compiler.read_text().replace(
+            "import sys\n",
+            "import sys\n"
+            "with open(__file__, 'a') as handle:\n"
+            "    handle.write('# replaced\\n' * ('--version' in sys.argv))\n",
+            1,
+        )
+    )
+
+    assert _command(fixture, tmp_path / "out") == 2
+
+
+def test_compiler_symlink_retargeted_during_capture_keeps_the_hashed_binary(tmp_path: Path):
+    fixture = _copy_fixture(tmp_path)
+    link = fixture / "bin" / "vyper"
+    link.symlink_to("fake-vyper-baseline")
+    _replace(fixture / "receipt.toml", "./bin/fake-vyper-baseline", "./bin/vyper")
+    _write_runner(
+        fixture,
+        "link = pathlib.Path('bin/vyper')\n"
+        "link.unlink()\n"
+        "link.symlink_to('fake-vyper-candidate')\n"
+        "output.write_text(json.dumps([{'case': 'a', 'success': True}]))",
+    )
+    output_dir = tmp_path / "out"
+
+    assert _command(fixture, output_dir) == 0
+    result = json.loads((output_dir / "receipt.generated.json").read_text())
+    baseline = fixture / "bin" / "fake-vyper-baseline"
+    assert result["baseline"]["compiler"]["executable"] == baseline.as_posix()
+    assert (
+        result["baseline"]["compiler"]["sha256"]
+        == hashlib.sha256(baseline.read_bytes()).hexdigest()
+    )
+    assert {item["category"] for item in _differences(output_dir)} == {"bytecode"}
+
+
+def test_source_changed_during_capture_returns_two(tmp_path: Path):
+    fixture = _copy_fixture(tmp_path)
+    _write_runner(
+        fixture,
+        "pathlib.Path('Counter.vy').write_text('# replaced')\n"
+        "output.write_text(json.dumps([{'case': 'a', 'success': True}]))",
+    )
+
+    assert _command(fixture, tmp_path / "out") == 2

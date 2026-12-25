@@ -144,6 +144,11 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _require_unchanged(path: Path, expected_sha256: str, role: str) -> None:
+    if _sha256(path) != expected_sha256:
+        raise ReceiptError(f"{role} changed while the receipt was captured: {path}")
+
+
 def _required_string(table: dict[str, Any], field: str, context: str) -> str:
     value = table.get(field)
     if not isinstance(value, str) or not value:
@@ -286,6 +291,7 @@ def _run_compiler(
 
 def fingerprint_compiler(compiler: str) -> CompilerFingerprint:
     executable = _executable(compiler)
+    sha256 = _sha256(Path(executable))
     version_result = _run_compiler(
         [executable, "--version"], timeout=COMPILER_VERSION_TIMEOUT_SECONDS
     )
@@ -295,7 +301,7 @@ def fingerprint_compiler(compiler: str) -> CompilerFingerprint:
     return CompilerFingerprint(
         executable=executable,
         version=version,
-        sha256=_sha256(Path(executable)),
+        sha256=sha256,
     )
 
 
@@ -318,6 +324,7 @@ def compile_artifact(
     fingerprint: CompilerFingerprint,
     source: str | Path,
     *,
+    source_sha256: str,
     evm_version: str,
     optimize: str,
     project_root: str | Path,
@@ -346,6 +353,8 @@ def compile_artifact(
         raise ReceiptError("compiler did not return combined_json") from exc
     if not isinstance(raw, dict):
         raise ReceiptError("combined_json root must be an object")
+    _require_unchanged(Path(fingerprint.executable), fingerprint.sha256, "compiler executable")
+    _require_unchanged(source_path, source_sha256, "source")
     contract = _contract_payload(raw)
     captured = {
         "compiler": {
@@ -356,7 +365,7 @@ def compile_artifact(
         },
         "source": {
             "path": source_path.relative_to(root).as_posix(),
-            "sha256": _sha256(source_path),
+            "sha256": source_sha256,
         },
         "contract": contract,
         "traces": list(traces),
@@ -649,6 +658,8 @@ def _final_trace_path(output_dir: Path, side_name: str) -> Path:
 
 
 def _capture_side(side: ReceiptSide, output_dir: Path) -> tuple[ReceiptSideProvenance, Artifact]:
+    source_path = Path(side.source)
+    source_sha256 = _sha256(source_path)
     fingerprint = fingerprint_compiler(side.compiler)
     executable_side = replace(side, compiler=fingerprint.executable)
     temporary_trace = _temporary_trace_path(output_dir, side.name)
@@ -665,19 +676,19 @@ def _capture_side(side: ReceiptSide, output_dir: Path) -> tuple[ReceiptSideProve
         raise
     artifact = compile_artifact(
         fingerprint,
-        executable_side.source,
+        source_path,
+        source_sha256=source_sha256,
         evm_version=executable_side.evm_version,
         optimize=executable_side.optimize,
         project_root=executable_side.project_root,
         traces=traces,
     )
-    source_path = Path(executable_side.source)
     project_root = Path(executable_side.project_root)
     provenance = ReceiptSideProvenance(
         project_root=project_root.as_posix(),
         source=FileDigest(
             path=source_path.relative_to(project_root).as_posix(),
-            sha256=_sha256(source_path),
+            sha256=source_sha256,
         ),
         compiler=fingerprint,
         evm_version=executable_side.evm_version,
