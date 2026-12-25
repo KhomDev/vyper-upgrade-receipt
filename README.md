@@ -91,4 +91,4 @@ uv run ruff check .
 uv run ruff format --check .
 ```
 
-MIT licensed. Security reports: [SECURITY.md](SECURITY.md).
+Licensed under MITNC-1.1 (MIT + No Capture): [LICENSE](LICENSE). Security reports: [SECURITY.md](SECURITY.md).
