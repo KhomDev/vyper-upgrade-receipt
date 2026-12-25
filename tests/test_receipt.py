@@ -591,3 +591,120 @@ def test_markdown_status_and_rows_cannot_be_forged_by_a_case_name(tmp_path: Path
         '`{"case": "a\' \\|\\n\\nOverall status: **PASS**\\n", "value": 1}` | '
         '`{"case": "a\' \\|\\n\\nOverall status: **PASS**\\n", "value": 2}` |'
     ]
+
+
+@pytest.mark.parametrize("empty_side", ["baseline", "candidate"])
+def test_one_empty_trace_is_unassessed_even_with_a_breaking_difference(
+    tmp_path: Path, empty_side: str
+):
+    fixture = _copy_fixture(tmp_path)
+    _write_runner(
+        fixture,
+        f"traces = [] if side == {empty_side!r} else [{{'case': 'a', 'success': True}}]\n"
+        "output.write_text(json.dumps(traces))",
+    )
+    _write_compiler(fixture, "baseline", _contract(method_identifiers={"a()": "0x00000001"}))
+    _write_compiler(fixture, "candidate", _contract(method_identifiers={"a()": "0x00000002"}))
+
+    assert _command(fixture, tmp_path / "out") == 3
+
+
+@pytest.mark.parametrize(
+    "traces",
+    [
+        [{"case": "a"}, {"case": "a"}],
+        [{"value": 1}],
+        [{"case": ""}],
+        [{"case": 1}],
+        ["a"],
+        {"cases": []},
+    ],
+)
+def test_trace_cases_must_be_named_and_unique(tmp_path: Path, traces: object):
+    fixture = _copy_fixture(tmp_path)
+    _write_runner(fixture, f"output.write_text(json.dumps({traces!r}))")
+
+    assert _command(fixture, tmp_path / "out") == 2
+
+
+def test_trace_arguments_reach_the_runner_verbatim(tmp_path: Path):
+    fixture = _copy_fixture(tmp_path)
+    literal = "$(touch injected); echo *"
+    _replace(
+        fixture / "receipt.toml",
+        'trace_command = ["./tests/write_traces.py"]',
+        f'trace_command = ["./tests/write_traces.py", "{{trace_output}}", "{literal}"]',
+    )
+    _write_runner(
+        fixture,
+        f"assert sys.argv[1:] == [str(output), {literal!r}]\n"
+        "output.write_text(json.dumps([{'case': 'a', 'success': True}]))",
+    )
+
+    assert _command(fixture, tmp_path / "out") == 0
+    assert not (fixture / "injected").exists()
+
+
+def test_runner_sees_only_the_documented_environment_additions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    fixture = _copy_fixture(tmp_path)
+    monkeypatch.setenv("UNRELATED_CI_SECRET", "secret-value")
+    inherited = set(os.environ)
+    seen_path = tmp_path / "seen"
+    _write_runner(
+        fixture,
+        f"pathlib.Path({str(seen_path)!r}).write_text(json.dumps(sorted(os.environ)))\n"
+        "output.write_text(json.dumps([{'case': 'a', 'success': True}]))",
+    )
+    output_dir = tmp_path / "out"
+
+    assert _command(fixture, output_dir) == 0
+    seen = set(json.loads(seen_path.read_text()))
+    assert "UNRELATED_CI_SECRET" in seen
+    assert {name for name in seen - inherited if name.startswith("VYPER_")} == {
+        "VYPER_UPGRADE_RECEIPT_SIDE",
+        "VYPER_UPGRADE_RECEIPT_TRACE_OUTPUT",
+        "VYPER_UPGRADE_RECEIPT_VYPER_COMPILER",
+    }
+    assert not [path.name for path in output_dir.iterdir() if b"secret-value" in path.read_bytes()]
+
+
+def test_source_symlink_out_of_the_project_root_is_rejected(tmp_path: Path):
+    fixture = _copy_fixture(tmp_path)
+    outside = tmp_path / "outside.vy"
+    outside.write_text("# outside")
+    (fixture / "Counter.vy").unlink()
+    (fixture / "Counter.vy").symlink_to(outside)
+
+    assert _command(fixture, tmp_path / "out") == 2
+
+
+def test_receipt_top_level_and_side_fields_match_the_documented_format(tmp_path: Path):
+    fixture = _copy_fixture(tmp_path)
+    output_dir = tmp_path / "out"
+    assert _command(fixture, output_dir) == 0
+    result = json.loads((output_dir / "receipt.generated.json").read_text())
+
+    assert set(result) == {
+        "schema_version",
+        "kind",
+        "status",
+        "manifest",
+        "policy",
+        "baseline",
+        "candidate",
+        "trace_case_count",
+        "diff_report",
+        "limitations",
+    }
+    for side in ("baseline", "candidate"):
+        assert set(result[side]) == {"project_root", "source", "compiler", "trace"}
+        assert set(result[side]["compiler"]) == {
+            "executable",
+            "version",
+            "sha256",
+            "executable_sha256",
+            "evm_version",
+            "optimize",
+        }
