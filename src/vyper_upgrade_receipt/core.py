@@ -16,6 +16,14 @@ TRACE_OUTPUT_PLACEHOLDER = "{trace_output}"
 TRACE_COMMAND_TIMEOUT_SECONDS = 120
 COMPILER_TIMEOUT_SECONDS = 120
 COMPILER_VERSION_TIMEOUT_SECONDS = 10
+RECEIPT_JSON_NAME = "receipt.generated.json"
+RECEIPT_MARKDOWN_NAME = "receipt.generated.md"
+GENERATED_NAMES = (
+    RECEIPT_JSON_NAME,
+    RECEIPT_MARKDOWN_NAME,
+    "baseline.trace.generated.json",
+    "candidate.trace.generated.json",
+)
 LIMITATIONS = (
     "This receipt records declared source, compiler, policy, and trace evidence.",
     "It does not prove test-command integrity or that the traces exercised intended behavior.",
@@ -609,15 +617,16 @@ def _reject_json_constant(name: str) -> None:
     raise ReceiptError(f"{name} is not valid JSON")
 
 
-def load_trace_output(path: str | Path) -> tuple[dict[str, Any], ...]:
-    trace_path = Path(path).resolve()
+def _read_trace_output(trace_path: Path) -> bytes:
     if not trace_path.is_file():
         raise ReceiptError(f"trace output was not written: {trace_path}")
+    return trace_path.read_bytes()
+
+
+def _parse_traces(content: bytes, trace_path: Path) -> tuple[dict[str, Any], ...]:
     try:
-        raw = json.loads(
-            trace_path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant
-        )
-    except (OSError, ValueError, RecursionError) as exc:
+        raw = json.loads(content.decode("utf-8"), parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError) as exc:
         raise ReceiptError(f"invalid trace JSON in {trace_path}: {exc}") from exc
     traces = raw.get("traces") if isinstance(raw, dict) else raw
     if not isinstance(traces, list) or not all(isinstance(trace, dict) for trace in traces):
@@ -649,31 +658,46 @@ def _temporary_trace_path(output_dir: Path, side_name: str) -> Path:
     return path
 
 
-def _final_trace_path(output_dir: Path, side_name: str) -> Path:
-    path = output_dir / f"{side_name}.trace.generated.json"
-    _ensure_inside_output(path, output_dir)
-    if path.is_symlink():
-        raise ReceiptError(f"refusing symlink trace output path: {path}")
-    return path
+def _trace_name(side_name: str) -> str:
+    return f"{side_name}.trace.generated.json"
 
 
-def _capture_side(side: ReceiptSide, output_dir: Path) -> tuple[ReceiptSideProvenance, Artifact]:
+def _remove_generated_outputs(output_dir: Path) -> None:
+    for name in GENERATED_NAMES:
+        path = output_dir / name
+        if path.is_symlink():
+            raise ReceiptError(f"refusing symlink output path: {path}")
+        path.unlink(missing_ok=True)
+
+
+def _write_atomically(path: Path, content: bytes) -> None:
+    temporary = path.with_name(f".{path.name}.tmp")
+    temporary.unlink(missing_ok=True)
+    try:
+        with temporary.open("xb") as handle:
+            handle.write(content)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _capture_side(
+    side: ReceiptSide, output_dir: Path
+) -> tuple[ReceiptSideProvenance, Artifact, bytes]:
     source_path = Path(side.source)
     source_sha256 = _sha256(source_path)
     fingerprint = fingerprint_compiler(side.compiler)
     executable_side = replace(side, compiler=fingerprint.executable)
     temporary_trace = _temporary_trace_path(output_dir, side.name)
-    final_trace = _final_trace_path(output_dir, side.name)
     try:
         temporary_trace.unlink()
         run_trace_command(executable_side, temporary_trace)
         if temporary_trace.is_symlink():
             raise ReceiptError(f"refusing symlink trace output path: {temporary_trace}")
-        traces = load_trace_output(temporary_trace)
-        temporary_trace.replace(final_trace)
-    except Exception:
+        trace_bytes = _read_trace_output(temporary_trace)
+        traces = _parse_traces(trace_bytes, temporary_trace)
+    finally:
         temporary_trace.unlink(missing_ok=True)
-        raise
     artifact = compile_artifact(
         fingerprint,
         source_path,
@@ -694,12 +718,12 @@ def _capture_side(side: ReceiptSide, output_dir: Path) -> tuple[ReceiptSideProve
         evm_version=executable_side.evm_version,
         optimize=executable_side.optimize,
         trace=TraceProvenance(
-            path=final_trace.name,
-            sha256=_sha256(final_trace),
+            path=_trace_name(side.name),
+            sha256=hashlib.sha256(trace_bytes).hexdigest(),
             case_count=len(traces),
         ),
     )
-    return provenance, artifact
+    return provenance, artifact, trace_bytes
 
 
 def _strict_unassessed(
@@ -717,11 +741,16 @@ def _strict_unassessed(
 
 
 def run_receipt(manifest_path: str | Path, output_dir: str | Path) -> ReceiptReport:
-    manifest = load_receipt_manifest(manifest_path)
     destination = _prepare_output_dir(output_dir)
+    _remove_generated_outputs(destination)
+    manifest = load_receipt_manifest(manifest_path)
     policy = load_policy(manifest.policy)
-    baseline_provenance, baseline_artifact = _capture_side(manifest.baseline, destination)
-    candidate_provenance, candidate_artifact = _capture_side(manifest.candidate, destination)
+    baseline_provenance, baseline_artifact, baseline_trace = _capture_side(
+        manifest.baseline, destination
+    )
+    candidate_provenance, candidate_artifact, candidate_trace = _capture_side(
+        manifest.candidate, destination
+    )
     diff_report = _strict_unassessed(
         compare(baseline_artifact, candidate_artifact, policy),
         baseline_provenance,
@@ -735,7 +764,19 @@ def run_receipt(manifest_path: str | Path, output_dir: str | Path) -> ReceiptRep
         candidate=candidate_provenance,
         diff_report=diff_report,
     )
-    write_receipt_outputs(receipt, destination)
+    contents = {
+        _trace_name("baseline"): baseline_trace,
+        _trace_name("candidate"): candidate_trace,
+        RECEIPT_MARKDOWN_NAME: render_receipt_markdown(receipt).encode("utf-8"),
+        RECEIPT_JSON_NAME: render_receipt_json(receipt).encode("utf-8"),
+    }
+    _remove_generated_outputs(destination)
+    try:
+        for name, content in contents.items():
+            _write_atomically(destination / name, content)
+    except BaseException:
+        _remove_generated_outputs(destination)
+        raise
     return receipt
 
 
@@ -830,16 +871,3 @@ def render_receipt_markdown(receipt: ReceiptReport) -> str:
     lines.extend(["", "## Limitations", ""])
     lines.extend(f"- {limitation}" for limitation in receipt.limitations)
     return "\n".join(lines) + "\n"
-
-
-def write_receipt_outputs(receipt: ReceiptReport, output_dir: str | Path) -> tuple[Path, Path]:
-    destination = _prepare_output_dir(output_dir)
-    json_path = destination / "receipt.generated.json"
-    markdown_path = destination / "receipt.generated.md"
-    _ensure_inside_output(json_path, destination)
-    _ensure_inside_output(markdown_path, destination)
-    if json_path.is_symlink() or markdown_path.is_symlink():
-        raise ReceiptError("refusing symlink receipt output path")
-    json_path.write_text(render_receipt_json(receipt), encoding="utf-8")
-    markdown_path.write_text(render_receipt_markdown(receipt), encoding="utf-8")
-    return json_path, markdown_path

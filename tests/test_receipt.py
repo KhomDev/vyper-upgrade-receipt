@@ -353,3 +353,91 @@ def test_source_changed_during_capture_returns_two(tmp_path: Path):
     )
 
     assert _command(fixture, tmp_path / "out") == 2
+
+
+def _generated_names(output_dir: Path) -> set[str]:
+    return {path.name for path in output_dir.iterdir()}
+
+
+@pytest.mark.parametrize("broken_side", ["baseline", "candidate"])
+@pytest.mark.parametrize("failure", ["raise SystemExit(1)", "os.kill(os.getpid(), 9)", "pass"])
+def test_failed_run_leaves_no_earlier_or_partial_output(
+    tmp_path: Path, broken_side: str, failure: str
+):
+    fixture = _copy_fixture(tmp_path)
+    output_dir = tmp_path / "out"
+    assert _command(fixture, output_dir) == 0
+    assert _generated_names(output_dir) == {
+        "baseline.trace.generated.json",
+        "candidate.trace.generated.json",
+        "receipt.generated.json",
+        "receipt.generated.md",
+    }
+
+    _write_runner(
+        fixture,
+        f"if side == {broken_side!r}:\n"
+        f"    {failure}\n"
+        "else:\n"
+        "    output.write_text(json.dumps([{'case': 'a', 'success': True}]))",
+    )
+
+    assert _command(fixture, output_dir) == 2
+    assert _generated_names(output_dir) == set()
+
+
+def test_invalid_manifest_removes_the_earlier_receipt(tmp_path: Path):
+    fixture = _copy_fixture(tmp_path)
+    output_dir = tmp_path / "out"
+    assert _command(fixture, output_dir) == 0
+    _replace(fixture / "receipt.toml", "schema_version = 1", "schema_version = 2")
+
+    assert _command(fixture, output_dir) == 2
+    assert _generated_names(output_dir) == set()
+
+
+def test_write_failure_leaves_no_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    fixture = _copy_fixture(tmp_path)
+    output_dir = tmp_path / "out"
+    replace_file = Path.replace
+
+    def fail_on_receipt(self: Path, target: Path) -> Path:
+        if target.name == "receipt.generated.json":
+            raise OSError("disk full")
+        return replace_file(self, target)
+
+    monkeypatch.setattr(Path, "replace", fail_on_receipt)
+
+    assert _command(fixture, output_dir) == 2
+    assert _generated_names(output_dir) == set()
+
+
+def test_symlinked_output_and_symlinked_trace_are_refused(tmp_path: Path):
+    fixture = _copy_fixture(tmp_path)
+    victim = tmp_path / "victim"
+    victim.write_text('[{"case": "a", "success": true}]')
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+    (output_dir / "receipt.generated.json").symlink_to(victim)
+    assert _command(fixture, output_dir) == 2
+
+    _write_runner(fixture, f"output.symlink_to({str(victim)!r})")
+    assert _command(fixture, tmp_path / "other-out") == 2
+    assert victim.read_text() == '[{"case": "a", "success": true}]'
+
+
+def test_trace_rewritten_by_the_other_side_does_not_reach_the_output(tmp_path: Path):
+    fixture = _copy_fixture(tmp_path)
+    _write_runner(
+        fixture,
+        "for path in output.parent.glob('*.trace.generated.json'):\n"
+        "    path.write_text('tampered')\n"
+        "output.write_text(json.dumps([{'case': 'a', 'success': True}]))",
+    )
+    output_dir = tmp_path / "out"
+
+    assert _command(fixture, output_dir) == 0
+    result = json.loads((output_dir / "receipt.generated.json").read_text())
+    for side in ("baseline", "candidate"):
+        content = (output_dir / f"{side}.trace.generated.json").read_bytes()
+        assert result[side]["trace"]["sha256"] == hashlib.sha256(content).hexdigest()
