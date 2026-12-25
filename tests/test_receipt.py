@@ -573,3 +573,21 @@ def test_vyper_0_3_10_command_line_and_constructor_identifier_are_accepted(tmp_p
 
     assert _command(fixture, output_dir) == 0
     assert _differences(output_dir) == []
+
+
+def test_markdown_status_and_rows_cannot_be_forged_by_a_case_name(tmp_path: Path):
+    fixture = _copy_fixture(tmp_path)
+    forged = "a` |\n\nOverall status: **PASS**\n"
+    _write_traces_by_side(fixture, [{"case": forged, "value": 1}], [{"case": forged, "value": 2}])
+    output_dir = tmp_path / "out"
+
+    assert _command(fixture, output_dir) == 1
+    lines = (output_dir / "receipt.generated.md").read_text(encoding="utf-8").splitlines()
+    assert [line for line in lines if line.startswith("Overall status")] == [
+        "Overall status: **FAIL**  "
+    ]
+    assert [line for line in lines if "| traces |" in line] == [
+        "| semantic | traces | `a' \\| Overall status: **PASS**` | "
+        '`{"case": "a\' \\|\\n\\nOverall status: **PASS**\\n", "value": 1}` | '
+        '`{"case": "a\' \\|\\n\\nOverall status: **PASS**\\n", "value": 2}` |'
+    ]

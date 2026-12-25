@@ -836,11 +836,16 @@ def render_receipt_json(receipt: ReceiptReport) -> str:
     return json.dumps(receipt_data(receipt), indent=2, sort_keys=True) + "\n"
 
 
+def _markdown_code(value: str) -> str:
+    one_line = " ".join(value.split())
+    return f"`{one_line.replace('`', "'").replace('|', '\\|')}`"
+
+
 def _markdown_cell(value: object, limit: int = 64) -> str:
     rendered = json.dumps(value, sort_keys=True, default=str)
     if len(rendered) > limit:
         rendered = rendered[: limit - 1] + "…"
-    return rendered.replace("|", "\\|")
+    return _markdown_code(rendered)
 
 
 def render_receipt_markdown(receipt: ReceiptReport) -> str:
@@ -855,16 +860,16 @@ def render_receipt_markdown(receipt: ReceiptReport) -> str:
         "",
         "| Input | Path | SHA-256 |",
         "|---|---|---|",
-        f"| manifest | `{receipt.manifest.path}` | `{receipt.manifest.sha256}` |",
-        f"| policy | `{receipt.policy.path}` | `{receipt.policy.sha256}` |",
+        f"| manifest | {_markdown_code(receipt.manifest.path)} | `{receipt.manifest.sha256}` |",
+        f"| policy | {_markdown_code(receipt.policy.path)} | `{receipt.policy.sha256}` |",
         "",
         "| Side | Source | Compiler | Compiler SHA-256 | Trace | Cases |",
         "|---|---|---|---|---|---:|",
     ]
     for name, side in (("baseline", receipt.baseline), ("candidate", receipt.candidate)):
         lines.append(
-            f"| {name} | `{side.source.path}` `{side.source.sha256}` | "
-            f"`{side.compiler.version}` | `{side.compiler.sha256}` | "
+            f"| {name} | {_markdown_code(side.source.path)} `{side.source.sha256}` | "
+            f"{_markdown_code(side.compiler.version)} | `{side.compiler.sha256}` | "
             f"`{side.trace.path}` `{side.trace.sha256}` | {side.trace.case_count} |"
         )
     lines.extend(
@@ -878,9 +883,10 @@ def render_receipt_markdown(receipt: ReceiptReport) -> str:
     )
     for difference in receipt.diff_report.differences:
         lines.append(
-            f"| {difference.severity} | {difference.category} | `{difference.path}` | "
-            f"`{_markdown_cell(difference.baseline)}` | "
-            f"`{_markdown_cell(difference.candidate)}` |"
+            f"| {difference.severity} | {difference.category} | "
+            f"{_markdown_code(difference.path)} | "
+            f"{_markdown_cell(difference.baseline)} | "
+            f"{_markdown_cell(difference.candidate)} |"
         )
     if not receipt.diff_report.differences:
         lines.append("| — | — | — | no differences | no differences |")
