@@ -24,6 +24,7 @@ GENERATED_NAMES = (
     "baseline.trace.generated.json",
     "candidate.trace.generated.json",
 )
+CONSTRUCTOR_IDENTIFIER_PREFIX = "__init__("
 LIMITATIONS = (
     "This receipt records declared source, compiler, policy, and trace evidence.",
     "It does not prove test-command integrity or that the traces exercised intended behavior.",
@@ -350,7 +351,7 @@ def compile_artifact(
         "combined_json",
         "--evm-version",
         evm_version,
-        "-O",
+        "--optimize",
         optimize,
         "-p",
         root.as_posix(),
@@ -419,7 +420,11 @@ def _artifact_from_data(raw: object, path: str) -> Artifact:
         compiler=compiler,
         source=source,
         abi=tuple(abi),
-        method_identifiers={str(key): str(value) for key, value in methods.items()},
+        method_identifiers={
+            str(key): str(value)
+            for key, value in methods.items()
+            if not str(key).startswith(CONSTRUCTOR_IDENTIFIER_PREFIX)
+        },
         storage_layout=layout,
         bytecode_runtime=bytecode,
         traces=tuple(traces),

@@ -553,3 +553,23 @@ def test_bare_compiler_name_never_resolves_to_the_working_directory(
 
     monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
     assert _command(fixture, tmp_path / "out") == 0
+
+
+def test_vyper_0_3_10_command_line_and_constructor_identifier_are_accepted(tmp_path: Path):
+    fixture = _copy_fixture(tmp_path)
+    compiler = fixture / "bin" / "fake-vyper-baseline"
+    contract = _contract(
+        method_identifiers={"__init__(uint256)": "0xd6cdca0d", "current()": "0x9fa6a6e3"}
+    )
+    _write_script(
+        compiler,
+        "import json, sys\n"
+        "if '-O' in sys.argv: raise SystemExit('unrecognized arguments: -O')\n"
+        f"compiled = json.dumps({{'C.vy': {contract!r}}})\n"
+        "print('0.3.10' if '--version' in sys.argv else compiled)",
+    )
+    _write_compiler(fixture, "candidate", _contract(method_identifiers={"current()": "0x9fa6a6e3"}))
+    output_dir = tmp_path / "out"
+
+    assert _command(fixture, output_dir) == 0
+    assert _differences(output_dir) == []
