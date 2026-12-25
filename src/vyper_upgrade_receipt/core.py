@@ -477,11 +477,14 @@ def _abi_index(abi: tuple[dict[str, Any], ...]) -> dict[str, dict[str, Any]]:
         name = str(item.get("name", kind))
         inputs = item.get("inputs", [])
         signature = f"{name}({','.join(_abi_type(value) for value in inputs)})"
-        indexed[f"{kind}:{signature}"] = {
+        entry = {
             "stateMutability": item.get("stateMutability", ""),
             "outputs": [_abi_type(value) for value in item.get("outputs", [])],
             "anonymous": item.get("anonymous", False),
         }
+        if kind == "event":
+            entry["indexed"] = [value.get("indexed", False) for value in inputs]
+        indexed[f"{kind}:{signature}"] = entry
     return indexed
 
 

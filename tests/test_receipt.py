@@ -498,3 +498,19 @@ def test_recorded_input_hash_covers_the_applied_content(tmp_path: Path, name: st
     assert _command(fixture, output_dir) == 0
     result = json.loads((output_dir / "receipt.generated.json").read_text())
     assert result[name.removesuffix(".toml").replace("receipt", "manifest")]["sha256"] == applied
+
+
+def test_event_indexed_change_is_an_abi_difference(tmp_path: Path):
+    fixture = _copy_fixture(tmp_path)
+    for side, indexed in (("baseline", True), ("candidate", False)):
+        event = {
+            "type": "event",
+            "name": "Moved",
+            "anonymous": False,
+            "inputs": [{"name": "who", "type": "address", "indexed": indexed}],
+        }
+        _write_compiler(fixture, side, _contract(abi=[event]))
+    output_dir = tmp_path / "out"
+
+    assert _command(fixture, output_dir) == 1
+    assert [item["path"] for item in _differences(output_dir)] == ["event:Moved(address)"]
