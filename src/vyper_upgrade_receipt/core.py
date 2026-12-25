@@ -105,6 +105,7 @@ class ReceiptSide:
 @dataclass(frozen=True)
 class ReceiptManifest:
     path: str
+    sha256: str
     policy: str
     baseline: ReceiptSide
     candidate: ReceiptSide
@@ -234,8 +235,8 @@ def _load_side(manifest_dir: Path, name: str, raw: object) -> ReceiptSide:
 def load_receipt_manifest(path: str | Path) -> ReceiptManifest:
     manifest_path = Path(path).resolve()
     try:
-        with manifest_path.open("rb") as handle:
-            raw = tomllib.load(handle)
+        content = manifest_path.read_bytes()
+        raw = tomllib.loads(content.decode("utf-8"))
     except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
         raise ReceiptError(f"invalid receipt TOML in {manifest_path}: {exc}") from exc
     except OSError as exc:
@@ -252,6 +253,7 @@ def load_receipt_manifest(path: str | Path) -> ReceiptManifest:
         raise ReceiptError(f"receipt manifest.policy is not a file: {policy}")
     return ReceiptManifest(
         path=manifest_path.as_posix(),
+        sha256=hashlib.sha256(content).hexdigest(),
         policy=policy.as_posix(),
         baseline=_load_side(manifest_path.parent, "baseline", raw.get("baseline")),
         candidate=_load_side(manifest_path.parent, "candidate", raw.get("candidate")),
@@ -430,31 +432,32 @@ def _set_of_strings(value: object, field: str) -> frozenset[str]:
     return frozenset(value)
 
 
-def load_policy(path: str | Path) -> Policy:
+def load_policy(path: str | Path) -> tuple[Policy, str]:
     try:
-        with Path(path).open("rb") as handle:
-            raw = tomllib.load(handle)
+        content = Path(path).read_bytes()
+        raw = tomllib.loads(content.decode("utf-8"))
     except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
         raise ReceiptError(f"could not load policy: {exc}") from exc
     _validate_keys(raw, {"policy"}, "policy file")
-    policy = raw.get("policy")
-    if not isinstance(policy, dict):
+    table = raw.get("policy")
+    if not isinstance(table, dict):
         raise ReceiptError("[policy] must be a table")
-    _validate_keys(policy, {"fail_on", "ignore_trace_fields", "require_traces"}, "policy")
+    _validate_keys(table, {"fail_on", "ignore_trace_fields", "require_traces"}, "policy")
     fail_on = _set_of_strings(
-        policy.get("fail_on", ["abi", "selectors", "storage", "traces"]), "policy.fail_on"
+        table.get("fail_on", ["abi", "selectors", "storage", "traces"]), "policy.fail_on"
     )
     unknown = fail_on - {"abi", "selectors", "storage", "traces", "bytecode", "source"}
     if unknown:
         raise ReceiptError(f"unsupported fail_on categories: {', '.join(sorted(unknown))}")
     ignored = _set_of_strings(
-        policy.get("ignore_trace_fields", ["gas", "gas_used", "execution_time_ns"]),
+        table.get("ignore_trace_fields", ["gas", "gas_used", "execution_time_ns"]),
         "policy.ignore_trace_fields",
     )
-    require_traces = policy.get("require_traces", True)
+    require_traces = table.get("require_traces", True)
     if not isinstance(require_traces, bool):
         raise ReceiptError("policy.require_traces must be a boolean")
-    return Policy(fail_on=fail_on, ignore_trace_fields=ignored, require_traces=require_traces)
+    policy = Policy(fail_on=fail_on, ignore_trace_fields=ignored, require_traces=require_traces)
+    return policy, hashlib.sha256(content).hexdigest()
 
 
 def _abi_type(parameter: dict[str, Any]) -> str:
@@ -754,7 +757,7 @@ def run_receipt(manifest_path: str | Path, output_dir: str | Path) -> ReceiptRep
     destination = _prepare_output_dir(output_dir)
     _remove_generated_outputs(destination)
     manifest = load_receipt_manifest(manifest_path)
-    policy = load_policy(manifest.policy)
+    policy, policy_sha256 = load_policy(manifest.policy)
     baseline_provenance, baseline_artifact, baseline_trace = _capture_side(
         manifest.baseline, destination
     )
@@ -768,8 +771,8 @@ def run_receipt(manifest_path: str | Path, output_dir: str | Path) -> ReceiptRep
     )
     receipt = ReceiptReport(
         status=diff_report.status,
-        manifest=FileDigest(path=manifest.path, sha256=_sha256(Path(manifest.path))),
-        policy=FileDigest(path=manifest.policy, sha256=_sha256(Path(manifest.policy))),
+        manifest=FileDigest(path=manifest.path, sha256=manifest.sha256),
+        policy=FileDigest(path=manifest.policy, sha256=policy_sha256),
         baseline=baseline_provenance,
         candidate=candidate_provenance,
         diff_report=diff_report,

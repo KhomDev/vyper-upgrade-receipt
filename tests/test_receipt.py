@@ -482,3 +482,19 @@ def test_policy_that_does_not_say_what_was_meant_returns_two(tmp_path: Path, pol
     (fixture / "policy.toml").write_text(policy)
 
     assert _command(fixture, tmp_path / "out") == 2
+
+
+@pytest.mark.parametrize("name", ["policy.toml", "receipt.toml"])
+def test_recorded_input_hash_covers_the_applied_content(tmp_path: Path, name: str):
+    fixture = _copy_fixture(tmp_path)
+    applied = hashlib.sha256((fixture / name).read_bytes()).hexdigest()
+    _write_runner(
+        fixture,
+        f"pathlib.Path({name!r}).write_text('replaced')\n"
+        "output.write_text(json.dumps([{'case': 'a', 'success': True}]))",
+    )
+    output_dir = tmp_path / "out"
+
+    assert _command(fixture, output_dir) == 0
+    result = json.loads((output_dir / "receipt.generated.json").read_text())
+    assert result[name.removesuffix(".toml").replace("receipt", "manifest")]["sha256"] == applied
