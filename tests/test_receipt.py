@@ -826,3 +826,47 @@ def test_output_path_that_is_a_file_returns_two(tmp_path: Path):
 
     assert _command(fixture, output) == 2
     assert output.read_text() == "keep"
+
+
+@pytest.mark.parametrize("ending", ["raise SystemExit(1)", "os.kill(os.getpid(), 9)"])
+def test_valid_trace_from_a_failed_or_killed_runner_is_refused(tmp_path: Path, ending: str):
+    fixture = _copy_fixture(tmp_path)
+    _write_runner(
+        fixture,
+        f"output.write_text(json.dumps([{{'case': 'a', 'success': True}}]))\n{ending}",
+    )
+
+    assert _command(fixture, tmp_path / "out") == 2
+
+
+@pytest.mark.parametrize("failing_call", ["'--version' in sys.argv", "'--version' not in sys.argv"])
+def test_valid_output_from_a_failed_compiler_is_refused(tmp_path: Path, failing_call: str):
+    fixture = _copy_fixture(tmp_path)
+    compiler = fixture / "bin" / "fake-vyper-baseline"
+    compiler.write_text(compiler.read_text() + f"\nraise SystemExit(int({failing_call}))\n")
+
+    assert _command(fixture, tmp_path / "out") == 2
+
+
+def test_compiler_without_a_version_is_refused(tmp_path: Path):
+    fixture = _copy_fixture(tmp_path)
+    _write_script(
+        fixture / "bin" / "fake-vyper-baseline",
+        "import json, sys\n"
+        f"compiled = json.dumps({{'C.vy': {_contract()!r}}})\n"
+        "print('' if '--version' in sys.argv else compiled)",
+    )
+
+    assert _command(fixture, tmp_path / "out") == 2
+
+
+def test_output_with_two_contracts_is_refused(tmp_path: Path):
+    fixture = _copy_fixture(tmp_path)
+    contracts = {"a.vy": _contract(), "b.vy": _contract()}
+    _write_script(
+        fixture / "bin" / "fake-vyper-baseline",
+        "import json, sys\n"
+        f"print('fake' if '--version' in sys.argv else json.dumps({contracts!r}))",
+    )
+
+    assert _command(fixture, tmp_path / "out") == 2
