@@ -527,3 +527,15 @@ def test_ignored_trace_field_does_not_hide_nested_state(tmp_path: Path):
 
     _write_traces_by_side(fixture, [{"case": "a", "gas": 1}], [{"case": "a", "gas": 2}])
     assert _command(fixture, tmp_path / "top-level") == 0
+
+
+@pytest.mark.parametrize(("baseline", "candidate"), [(True, 1), (False, 0), (1, 1.0)])
+def test_trace_values_of_different_json_types_differ(
+    tmp_path: Path, baseline: object, candidate: object
+):
+    fixture = _copy_fixture(tmp_path)
+    _write_traces_by_side(
+        fixture, [{"case": "a", "value": baseline}], [{"case": "a", "value": candidate}]
+    )
+
+    assert _command(fixture, tmp_path / "out") == 1

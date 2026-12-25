@@ -506,6 +506,10 @@ def _trace_index(traces: tuple[dict[str, Any], ...], ignored: frozenset[str]) ->
     return indexed
 
 
+def _same_json(left: Any, right: Any) -> bool:
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+
 def _mapping_differences(
     category: str,
     baseline: dict[str, Any],
@@ -516,7 +520,7 @@ def _mapping_differences(
     for key in sorted(set(baseline) | set(candidate)):
         left = baseline.get(key, "<missing>")
         right = candidate.get(key, "<missing>")
-        if left != right:
+        if not _same_json(left, right):
             differences.append(Difference(category, key, severity, left, right))
     return differences
 
