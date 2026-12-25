@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 from dataclasses import replace
@@ -539,3 +540,16 @@ def test_trace_values_of_different_json_types_differ(
     )
 
     assert _command(fixture, tmp_path / "out") == 1
+
+
+def test_bare_compiler_name_never_resolves_to_the_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    fixture = _copy_fixture(tmp_path)
+    shutil.copy(fixture / "bin" / "fake-vyper-baseline", tmp_path / "vyper-only-here")
+    _replace(fixture / "receipt.toml", "./bin/fake-vyper-baseline", "vyper-only-here")
+    monkeypatch.chdir(tmp_path)
+    assert _command(fixture, tmp_path / "out") == 2
+
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    assert _command(fixture, tmp_path / "out") == 0

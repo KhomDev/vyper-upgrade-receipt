@@ -266,7 +266,7 @@ def _executable(value: str) -> str:
     resolved = shutil.which(value)
     if resolved is None:
         candidate = Path(value).resolve()
-        if not candidate.is_file():
+        if not Path(value).is_absolute() or not candidate.is_file():
             raise ReceiptError(f"compiler executable not found: {value}")
         resolved = str(candidate)
     executable = Path(resolved).resolve()
