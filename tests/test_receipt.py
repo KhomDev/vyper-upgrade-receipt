@@ -441,3 +441,25 @@ def test_trace_rewritten_by_the_other_side_does_not_reach_the_output(tmp_path: P
     for side in ("baseline", "candidate"):
         content = (output_dir / f"{side}.trace.generated.json").read_bytes()
         assert result[side]["trace"]["sha256"] == hashlib.sha256(content).hexdigest()
+
+
+@pytest.mark.parametrize("field", ["method_identifiers", "layout", "bytecode_runtime"])
+def test_compiler_output_without_required_evidence_returns_two(tmp_path: Path, field: str):
+    fixture = _copy_fixture(tmp_path)
+    contract = _contract()
+    del contract[field]
+    for side in ("baseline", "candidate"):
+        _write_compiler(fixture, side, contract)
+
+    assert _command(fixture, tmp_path / "out") == 2
+
+
+@pytest.mark.parametrize(
+    "overrides", [{"abi": ["increment"]}, {"bytecode_runtime": 5}, {"bytecode_runtime": {}}]
+)
+def test_malformed_compiler_evidence_returns_two(tmp_path: Path, overrides: dict[str, object]):
+    fixture = _copy_fixture(tmp_path)
+    for side in ("baseline", "candidate"):
+        _write_compiler(fixture, side, _contract(**overrides))
+
+    assert _command(fixture, tmp_path / "out") == 2

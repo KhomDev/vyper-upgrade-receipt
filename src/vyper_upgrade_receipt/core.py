@@ -385,17 +385,25 @@ def _artifact_from_data(raw: object, path: str) -> Artifact:
     if not isinstance(raw, dict):
         raise ReceiptError("artifact root must be a JSON object")
     payload = _contract_payload(raw)
-    abi = payload.get("abi", [])
-    methods = payload.get("method_identifiers", {})
-    layout = payload.get("storage_layout", payload.get("layout", {}))
+    evidence = {
+        "abi": payload.get("abi"),
+        "method_identifiers": payload.get("method_identifiers"),
+        "storage layout": payload.get("storage_layout", payload.get("layout")),
+        "bytecode_runtime": payload.get("bytecode_runtime", payload.get("deployed_bytecode")),
+    }
+    missing = [name for name, value in evidence.items() if value is None]
+    if missing:
+        raise ReceiptError(f"compiler output is missing: {', '.join(missing)}")
+    abi, methods, layout, bytecode = evidence.values()
     traces = raw.get("traces", payload.get("traces", []))
-    bytecode = payload.get("bytecode_runtime", payload.get("deployed_bytecode", ""))
     if isinstance(bytecode, dict):
-        bytecode = bytecode.get("bytecode", "")
+        bytecode = bytecode.get("bytecode")
+    if not isinstance(bytecode, str):
+        raise ReceiptError("bytecode_runtime must be a string")
     compiler = raw.get("compiler", {})
     source = raw.get("source", {})
-    if not isinstance(abi, list):
-        raise ReceiptError("abi must be an array")
+    if not isinstance(abi, list) or not all(isinstance(item, dict) for item in abi):
+        raise ReceiptError("abi must be an array of objects")
     if not isinstance(methods, dict):
         raise ReceiptError("method_identifiers must be an object")
     if not isinstance(layout, dict):
@@ -411,7 +419,7 @@ def _artifact_from_data(raw: object, path: str) -> Artifact:
         abi=tuple(abi),
         method_identifiers={str(key): str(value) for key, value in methods.items()},
         storage_layout=layout,
-        bytecode_runtime=str(bytecode),
+        bytecode_runtime=bytecode,
         traces=tuple(traces),
     )
 
