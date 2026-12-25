@@ -463,3 +463,22 @@ def test_malformed_compiler_evidence_returns_two(tmp_path: Path, overrides: dict
         _write_compiler(fixture, side, _contract(**overrides))
 
     assert _command(fixture, tmp_path / "out") == 2
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        "",
+        'fail_on = ["bytecode"]',
+        '[polcy]\nfail_on = ["bytecode"]',
+        '[policy]\nfail-on = ["bytecode"]',
+        '[policy]\nfail_on = ["bytecodes"]',
+        '[policy]\nfail_on = "bytecode"',
+        '[policy]\nrequire_traces = "yes"',
+    ],
+)
+def test_policy_that_does_not_say_what_was_meant_returns_two(tmp_path: Path, policy: str):
+    fixture = _copy_fixture(tmp_path)
+    (fixture / "policy.toml").write_text(policy)
+
+    assert _command(fixture, tmp_path / "out") == 2

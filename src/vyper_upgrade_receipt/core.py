@@ -436,9 +436,11 @@ def load_policy(path: str | Path) -> Policy:
             raw = tomllib.load(handle)
     except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
         raise ReceiptError(f"could not load policy: {exc}") from exc
-    policy = raw.get("policy", {})
+    _validate_keys(raw, {"policy"}, "policy file")
+    policy = raw.get("policy")
     if not isinstance(policy, dict):
         raise ReceiptError("[policy] must be a table")
+    _validate_keys(policy, {"fail_on", "ignore_trace_fields", "require_traces"}, "policy")
     fail_on = _set_of_strings(
         policy.get("fail_on", ["abi", "selectors", "storage", "traces"]), "policy.fail_on"
     )
