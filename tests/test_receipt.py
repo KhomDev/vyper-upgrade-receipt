@@ -708,3 +708,121 @@ def test_receipt_top_level_and_side_fields_match_the_documented_format(tmp_path:
             "evm_version",
             "optimize",
         }
+
+
+FUNCTION = {
+    "type": "function",
+    "name": "current",
+    "stateMutability": "view",
+    "inputs": [],
+    "outputs": [{"name": "", "type": "uint256"}],
+}
+PAIR = {"name": "pair", "type": "tuple", "components": [{"name": "a", "type": "uint256"}]}
+SIGNED_PAIR = {"name": "pair", "type": "tuple", "components": [{"name": "a", "type": "int256"}]}
+
+
+@pytest.mark.parametrize(
+    ("category", "baseline", "candidate"),
+    [
+        ("abi", {"abi": [FUNCTION]}, {"abi": []}),
+        ("abi", {"abi": [FUNCTION]}, {"abi": [FUNCTION | {"stateMutability": "nonpayable"}]}),
+        (
+            "abi",
+            {"abi": [FUNCTION]},
+            {"abi": [FUNCTION | {"outputs": [{"name": "", "type": "int256"}]}]},
+        ),
+        (
+            "abi",
+            {"abi": [FUNCTION | {"inputs": [PAIR]}]},
+            {"abi": [FUNCTION | {"inputs": [SIGNED_PAIR]}]},
+        ),
+        ("selectors", {"method_identifiers": {"a()": "0x01"}}, {"method_identifiers": {}}),
+        ("storage", {"layout": {"a": {"slot": 0}}}, {"layout": {"a": {"slot": 1}}}),
+    ],
+)
+def test_breaking_change_in_each_artifact_category_fails(
+    tmp_path: Path, category: str, baseline: dict[str, object], candidate: dict[str, object]
+):
+    fixture = _copy_fixture(tmp_path)
+    _write_compiler(fixture, "baseline", _contract(**baseline))
+    _write_compiler(fixture, "candidate", _contract(**candidate))
+    output_dir = tmp_path / "out"
+
+    assert _command(fixture, output_dir) == 1
+    assert {item["category"] for item in _differences(output_dir)} == {category}
+
+
+def test_changed_source_fails_only_when_the_policy_says_so(tmp_path: Path):
+    fixture = _copy_fixture(tmp_path)
+    (fixture / "Changed.vy").write_text("# changed")
+    manifest = fixture / "receipt.toml"
+    head, candidate = manifest.read_text().split("[candidate]")
+    manifest.write_text(f"{head}[candidate]{candidate.replace('Counter.vy', 'Changed.vy')}")
+    assert _command(fixture, tmp_path / "default") == 0
+
+    _replace(fixture / "policy.toml", '"traces"]', '"traces", "source"]')
+    assert _command(fixture, tmp_path / "strict") == 1
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ('policy = "policy.toml"', 'policy = "policy.toml"\nextra = 1'),
+        ("[baseline]", "[baseline]\nextra = 1"),
+        ("[baseline]", "[other]"),
+        ('evm_version = "prague"', 'evm_version = ""'),
+        ('optimize = "gas"', 'optimize = "all"'),
+        ('trace_command = ["./tests/write_traces.py"]', "trace_command = []"),
+        ('policy = "policy.toml"', 'policy = "missing.toml"'),
+        ('source = "Counter.vy"', 'source = "missing.vy"'),
+        ('project_root = "."', 'project_root = "missing"'),
+    ],
+)
+def test_invalid_manifest_field_returns_two(tmp_path: Path, old: str, new: str):
+    fixture = _copy_fixture(tmp_path)
+    _replace(fixture / "receipt.toml", old, new)
+
+    assert _command(fixture, tmp_path / "out") == 2
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "pass",
+        "import sys\nif '--version' in sys.argv: print('fake')\nelse: raise SystemExit(1)",
+        "import sys\nprint('fake' if '--version' in sys.argv else '{}')",
+        "import sys\nprint('fake' if '--version' in sys.argv else '[]')",
+        "import sys\nprint('fake' if '--version' in sys.argv else 'not json')",
+        "import sys\n"
+        'two_contracts = \'{"a": {"abi": []}, "b": {"abi": []}}\'\n'
+        "print('fake' if '--version' in sys.argv else two_contracts)",
+    ],
+)
+def test_unusable_compiler_returns_two(tmp_path: Path, body: str):
+    fixture = _copy_fixture(tmp_path)
+    _write_script(fixture / "bin" / "fake-vyper-baseline", body)
+
+    assert _command(fixture, tmp_path / "out") == 2
+
+
+def test_missing_or_non_executable_compiler_returns_two(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    fixture = _copy_fixture(tmp_path)
+    compiler = fixture / "bin" / "fake-vyper-baseline"
+    compiler.chmod(0o644)
+    assert _command(fixture, tmp_path / "out") == 2
+    assert "is not executable" in capsys.readouterr().err
+
+    compiler.unlink()
+    assert _command(fixture, tmp_path / "out") == 2
+    assert "not found" in capsys.readouterr().err
+
+
+def test_output_path_that_is_a_file_returns_two(tmp_path: Path):
+    fixture = _copy_fixture(tmp_path)
+    output = tmp_path / "out"
+    output.write_text("keep")
+
+    assert _command(fixture, output) == 2
+    assert output.read_text() == "keep"
