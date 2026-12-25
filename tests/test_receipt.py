@@ -514,3 +514,16 @@ def test_event_indexed_change_is_an_abi_difference(tmp_path: Path):
 
     assert _command(fixture, output_dir) == 1
     assert [item["path"] for item in _differences(output_dir)] == ["event:Moved(address)"]
+
+
+def test_ignored_trace_field_does_not_hide_nested_state(tmp_path: Path):
+    fixture = _copy_fixture(tmp_path)
+    _write_traces_by_side(
+        fixture,
+        [{"case": "a", "gas": 1, "state": {"gas": "5"}}],
+        [{"case": "a", "gas": 2, "state": {"gas": "6"}}],
+    )
+    assert _command(fixture, tmp_path / "nested") == 1
+
+    _write_traces_by_side(fixture, [{"case": "a", "gas": 1}], [{"case": "a", "gas": 2}])
+    assert _command(fixture, tmp_path / "top-level") == 0

@@ -488,16 +488,10 @@ def _abi_index(abi: tuple[dict[str, Any], ...]) -> dict[str, dict[str, Any]]:
     return indexed
 
 
-def _clean_trace(value: Any, ignored: frozenset[str]) -> Any:
-    if isinstance(value, dict):
-        return {
-            key: _clean_trace(item, ignored)
-            for key, item in sorted(value.items())
-            if key not in ignored
-        }
-    if isinstance(value, list):
-        return [_clean_trace(item, ignored) for item in value]
-    return value
+def _without_ignored_top_level_fields(
+    trace: dict[str, Any], ignored: frozenset[str]
+) -> dict[str, Any]:
+    return {key: value for key, value in trace.items() if key not in ignored}
 
 
 def _trace_index(traces: tuple[dict[str, Any], ...], ignored: frozenset[str]) -> dict[str, Any]:
@@ -508,7 +502,7 @@ def _trace_index(traces: tuple[dict[str, Any], ...], ignored: frozenset[str]) ->
             raise ReceiptError("every trace requires a non-empty case string")
         if case in indexed:
             raise ReceiptError(f"duplicate trace case: {case}")
-        indexed[case] = _clean_trace(trace, ignored)
+        indexed[case] = _without_ignored_top_level_fields(trace, ignored)
     return indexed
 
 
