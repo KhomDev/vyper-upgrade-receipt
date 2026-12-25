@@ -223,7 +223,7 @@ def load_receipt_manifest(path: str | Path) -> ReceiptManifest:
     try:
         with manifest_path.open("rb") as handle:
             raw = tomllib.load(handle)
-    except tomllib.TOMLDecodeError as exc:
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
         raise ReceiptError(f"invalid receipt TOML in {manifest_path}: {exc}") from exc
     except OSError as exc:
         raise ReceiptError(f"could not read receipt manifest {manifest_path}: {exc}") from exc
@@ -262,24 +262,33 @@ def _executable(value: str) -> str:
     return executable.as_posix()
 
 
+def _run_compiler(
+    command: list[str], *, timeout: int, cwd: Path | None = None
+) -> subprocess.CompletedProcess[str]:
+    try:
+        completed = subprocess.run(
+            command, cwd=cwd, check=False, capture_output=True, timeout=timeout, shell=False
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ReceiptError(f"compiler timed out after {timeout} seconds: {command[0]}") from exc
+    except OSError as exc:
+        raise ReceiptError(f"could not execute compiler: {exc}") from exc
+    stderr = completed.stderr.decode("utf-8", errors="replace")
+    try:
+        stdout = completed.stdout.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ReceiptError(f"compiler output is not UTF-8: {command[0]}") from exc
+    if completed.returncode != 0:
+        message = stderr.strip() or stdout.strip()
+        raise ReceiptError(f"compiler exited {completed.returncode}: {message}")
+    return subprocess.CompletedProcess(command, completed.returncode, stdout, stderr)
+
+
 def fingerprint_compiler(compiler: str) -> CompilerFingerprint:
     executable = _executable(compiler)
-    try:
-        version_result = subprocess.run(
-            [executable, "--version"],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=COMPILER_VERSION_TIMEOUT_SECONDS,
-            shell=False,
-        )
-    except OSError as exc:
-        raise ReceiptError(f"could not execute compiler version command: {exc}") from exc
-    if version_result.returncode != 0:
-        message = version_result.stderr.strip() or version_result.stdout.strip()
-        raise ReceiptError(
-            f"compiler version command exited {version_result.returncode}: {message}"
-        )
+    version_result = _run_compiler(
+        [executable, "--version"], timeout=COMPILER_VERSION_TIMEOUT_SECONDS
+    )
     version = version_result.stdout.strip() or version_result.stderr.strip()
     if not version:
         raise ReceiptError("compiler version command returned no version")
@@ -330,24 +339,10 @@ def compile_artifact(
         root.as_posix(),
         source_path.as_posix(),
     ]
-    try:
-        completed = subprocess.run(
-            command,
-            cwd=root,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=COMPILER_TIMEOUT_SECONDS,
-            shell=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise ReceiptError(f"compiler invocation failed: {exc}") from exc
-    if completed.returncode != 0:
-        message = completed.stderr.strip() or completed.stdout.strip()
-        raise ReceiptError(f"compiler exited {completed.returncode}: {message}")
+    completed = _run_compiler(command, timeout=COMPILER_TIMEOUT_SECONDS, cwd=root)
     try:
         raw = json.loads(completed.stdout)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         raise ReceiptError("compiler did not return combined_json") from exc
     if not isinstance(raw, dict):
         raise ReceiptError("combined_json root must be an object")
@@ -414,7 +409,7 @@ def load_policy(path: str | Path) -> Policy:
     try:
         with Path(path).open("rb") as handle:
             raw = tomllib.load(handle)
-    except (OSError, tomllib.TOMLDecodeError) as exc:
+    except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
         raise ReceiptError(f"could not load policy: {exc}") from exc
     policy = raw.get("policy", {})
     if not isinstance(policy, dict):
@@ -586,8 +581,8 @@ def run_trace_command(side: ReceiptSide, trace_output: str | Path) -> None:
             cwd=side.project_root,
             env=environment,
             check=False,
-            capture_output=True,
-            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             timeout=TRACE_COMMAND_TIMEOUT_SECONDS,
             shell=False,
         )
@@ -601,13 +596,19 @@ def run_trace_command(side: ReceiptSide, trace_output: str | Path) -> None:
         raise ReceiptError(f"{side.name}.trace_command exited {completed.returncode}")
 
 
+def _reject_json_constant(name: str) -> None:
+    raise ReceiptError(f"{name} is not valid JSON")
+
+
 def load_trace_output(path: str | Path) -> tuple[dict[str, Any], ...]:
     trace_path = Path(path).resolve()
     if not trace_path.is_file():
         raise ReceiptError(f"trace output was not written: {trace_path}")
     try:
-        raw = json.loads(trace_path.read_text())
-    except (OSError, json.JSONDecodeError) as exc:
+        raw = json.loads(
+            trace_path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant
+        )
+    except (OSError, ValueError, RecursionError) as exc:
         raise ReceiptError(f"invalid trace JSON in {trace_path}: {exc}") from exc
     traces = raw.get("traces") if isinstance(raw, dict) else raw
     if not isinstance(traces, list) or not all(isinstance(trace, dict) for trace in traces):
@@ -828,6 +829,6 @@ def write_receipt_outputs(receipt: ReceiptReport, output_dir: str | Path) -> tup
     _ensure_inside_output(markdown_path, destination)
     if json_path.is_symlink() or markdown_path.is_symlink():
         raise ReceiptError("refusing symlink receipt output path")
-    json_path.write_text(render_receipt_json(receipt))
-    markdown_path.write_text(render_receipt_markdown(receipt))
+    json_path.write_text(render_receipt_json(receipt), encoding="utf-8")
+    markdown_path.write_text(render_receipt_markdown(receipt), encoding="utf-8")
     return json_path, markdown_path

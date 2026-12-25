@@ -33,6 +33,53 @@ def _replace(path: Path, old: str, new: str) -> None:
     path.write_text(content.replace(old, new))
 
 
+def _write_script(path: Path, body: str) -> None:
+    path.write_text(f"#!/usr/bin/env python3\n{body}\n", encoding="utf-8")
+    path.chmod(0o755)
+
+
+def _write_runner(fixture: Path, body: str) -> None:
+    prelude = (
+        "import json, os, pathlib, sys\n"
+        "side = os.environ['VYPER_UPGRADE_RECEIPT_SIDE']\n"
+        "compiler = pathlib.Path(os.environ['VYPER_UPGRADE_RECEIPT_VYPER_COMPILER'])\n"
+        "output = pathlib.Path(os.environ['VYPER_UPGRADE_RECEIPT_TRACE_OUTPUT'])\n"
+    )
+    _write_script(fixture / "tests" / "write_traces.py", prelude + body)
+
+
+def _write_traces_by_side(
+    fixture: Path, baseline: list[dict[str, object]], candidate: list[dict[str, object]]
+) -> None:
+    traces = {"baseline": baseline, "candidate": candidate}
+    _write_runner(fixture, f"output.write_text(json.dumps({traces!r}[side]))")
+
+
+def _write_compiler(fixture: Path, side: str, contract: dict[str, object]) -> None:
+    _write_script(
+        fixture / "bin" / f"fake-vyper-{side}",
+        "import json, sys\n"
+        f"compiled = json.dumps({{'C.vy': {contract!r}}})\n"
+        f"print('fake {side}' if '--version' in sys.argv else compiled)",
+    )
+
+
+def _contract(**overrides: object) -> dict[str, object]:
+    contract: dict[str, object] = {
+        "abi": [],
+        "bytecode_runtime": "0x00",
+        "layout": {},
+        "method_identifiers": {},
+    }
+    contract.update(overrides)
+    return contract
+
+
+def _differences(output_dir: Path) -> list[dict[str, object]]:
+    result = json.loads((output_dir / "receipt.generated.json").read_text(encoding="utf-8"))
+    return result["diff_report"]["differences"]
+
+
 def _command(fixture: Path, output_dir: Path) -> int:
     return main([str(fixture / "receipt.toml"), "--output-dir", str(output_dir)])
 
@@ -178,3 +225,68 @@ def test_generated_receipts_are_ignored():
         check=False,
     )
     assert ignored.returncode == 0
+
+
+def test_compiler_version_timeout_returns_two(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("vyper_upgrade_receipt.core.COMPILER_VERSION_TIMEOUT_SECONDS", 0.2)
+    fixture = _copy_fixture(tmp_path)
+    _write_script(fixture / "bin" / "fake-vyper-baseline", "import time; time.sleep(5)")
+
+    assert _command(fixture, tmp_path / "out") == 2
+
+
+def test_compile_timeout_and_trace_timeout_return_two(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("vyper_upgrade_receipt.core.COMPILER_TIMEOUT_SECONDS", 0.2)
+    slow_compiler = _copy_fixture(tmp_path / "compiler")
+    _write_script(
+        slow_compiler / "bin" / "fake-vyper-baseline",
+        "import sys, time; print('fake') if '--version' in sys.argv else time.sleep(5)",
+    )
+    assert _command(slow_compiler, tmp_path / "compiler-out") == 2
+
+    monkeypatch.setattr("vyper_upgrade_receipt.core.TRACE_COMMAND_TIMEOUT_SECONDS", 0.2)
+    slow_runner = _copy_fixture(tmp_path / "runner")
+    _write_runner(slow_runner, "import time; time.sleep(5)")
+    assert _command(slow_runner, tmp_path / "runner-out") == 2
+
+
+@pytest.mark.parametrize("name", ["receipt.toml", "policy.toml"])
+def test_non_utf8_toml_returns_two(tmp_path: Path, name: str):
+    fixture = _copy_fixture(tmp_path)
+    target = fixture / name
+    target.write_bytes(target.read_bytes() + b"# \xff\n")
+
+    assert _command(fixture, tmp_path / "out") == 2
+
+
+@pytest.mark.parametrize(
+    "payload", [b'[{"case": "\xff"}]', b'[{"case": "a", "value": NaN}]', b"[" * 200_000]
+)
+def test_malformed_trace_bytes_return_two(tmp_path: Path, payload: bytes):
+    fixture = _copy_fixture(tmp_path)
+    (fixture / "payload").write_bytes(payload)
+    _write_runner(fixture, "output.write_bytes(pathlib.Path('payload').read_bytes())")
+
+    assert _command(fixture, tmp_path / "out") == 2
+
+
+def test_runner_console_bytes_do_not_affect_the_result(tmp_path: Path):
+    fixture = _copy_fixture(tmp_path)
+    _write_runner(
+        fixture,
+        "sys.stdout.buffer.write(b'\\xff')\n"
+        "output.write_text(json.dumps([{'case': 'a', 'success': True}]))",
+    )
+
+    assert _command(fixture, tmp_path / "out") == 0
+
+
+def test_unexpected_exception_returns_two(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    def broken(*_: object) -> None:
+        raise RuntimeError("broken")
+
+    monkeypatch.setattr("vyper_upgrade_receipt.cli.run_receipt", broken)
+
+    assert main(["receipt.toml", "--output-dir", str(tmp_path)]) == 2
