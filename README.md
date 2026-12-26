@@ -102,4 +102,8 @@ uv run ruff check .
 uv run ruff format --check .
 ```
 
+The tests and the controlled example use executable `#!` scripts as fake compilers, so they need
+Linux or macOS. Windows is not supported: CI does not cover it, those scripts cannot start there,
+and a relative `trace_command` executable is not resolved from the project root.
+
 Licensed under MITNC-1.1 (MIT + No Capture): [LICENSE](LICENSE). Security reports: [SECURITY.md](SECURITY.md).
