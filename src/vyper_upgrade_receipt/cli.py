@@ -25,6 +25,12 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ReceiptError) as exc:
         print(f"vyper-upgrade-receipt: ERROR: {exc}", file=sys.stderr)
         return 2
+    except Exception as exc:
+        print(
+            f"vyper-upgrade-receipt: ERROR: unexpected {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        return 2
     print(f"vyper-upgrade-receipt: {receipt.status}")
     return receipt.exit_code
 

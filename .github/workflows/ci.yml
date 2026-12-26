@@ -10,8 +10,6 @@ permissions:
 jobs:
   qa:
     runs-on: ubuntu-latest
-    env:
-      UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6

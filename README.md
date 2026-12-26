@@ -47,8 +47,9 @@ trace_command = ["./scripts/capture-traces.py", "{trace_output}"]
 ```
 
 `trace_command` is argv, never a shell string. It runs from the declared project root. The
-only interpolation is whole-argument `{trace_output}`. Trace runners receive only three
-receipt-specific additions to their inherited environment:
+only interpolation is whole-argument `{trace_output}`. Trace runners inherit the complete
+environment of this process, **including any CI secrets in it**, plus only three
+receipt-specific additions:
 
 - `VYPER_UPGRADE_RECEIPT_SIDE`
 - `VYPER_UPGRADE_RECEIPT_TRACE_OUTPUT`
@@ -64,22 +65,32 @@ The requested output directory receives:
 - `receipt.generated.md`
 
 The receipt records manifest, policy, source, trace, and compiler-executable SHA-256 values;
-compiler versions; trace-case counts; the diff report; and limitations. It does not serialize
-the command environment or captured command stdout/stderr.
+compiler versions; trace-case counts; the diff report; and limitations. It also contains
+absolute paths of the manifest, policy, project root and compiler, so the same upgrade gives
+different bytes in a different directory.
+
+It does not serialize the command environment. Trace-runner console output is discarded. From
+the compiler it records the version text and any ABI, selector, storage or bytecode difference;
+when a compiler fails, its error text is printed to this tool's stderr and no receipt is written.
+
+Every run first removes these four files from the output directory. A run that exits `2` leaves
+none of them behind, unless the command line itself is invalid or one of them is a symlink, which
+the tool refuses to touch.
 
 | Exit | Meaning |
 |---:|---|
 | `0` | `PASS` — no policy-failing difference. |
 | `1` | `FAIL` — explicit policy failure. |
-| `2` | Invalid manifest/policy/output, missing compiler, runner failure, timeout, or I/O error. |
-| `3` | `UNASSESSED` — either valid trace output is empty. CI must block. |
+| `2` | Invalid manifest/policy/output, missing compiler, runner or compiler failure, incomplete compiler output, a compiler or source that changed during the run, timeout, or I/O error. |
+| `3` | `UNASSESSED` — either valid trace output is empty, whatever else differs. CI must block. |
 
 ## What a receipt does not prove
 
 A receipt records declared evidence. It does not prove that the trace command is honest, that
 the captured cases are complete, that two compiler versions are equivalent, that deployed
 runtime matches the captured source, or that the upgrade is safe in production. Those limits
-are part of the interface, not fine print.
+are part of the interface, not fine print. The [evidence limits](docs/receipt-format.md#evidence-limits)
+list what the hashes and the comparison leave out.
 
 See [the receipt format](docs/receipt-format.md) for the complete V1 contract.
 
